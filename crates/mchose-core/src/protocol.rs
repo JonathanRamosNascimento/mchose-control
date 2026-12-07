@@ -1,4 +1,5 @@
-//! Wire protocol of the MCHOSE "BLK" C-Media 2.4 GHz receiver.
+//! Wire protocol of the MCHOSE "BLK" C-Media headsets, spoken by the 2.4 GHz receiver
+//! and, with a few gaps (see [`Link::Wired`]), by the headset itself over its USB cable.
 //!
 //! Reverse-engineered from the official MCHOSE HUB (web build, `protocolProfile: BLK`)
 //! and cross-checked against the dongle's HID report descriptor. See `docs/PROTOCOL.md`.
@@ -15,12 +16,67 @@ use std::fmt;
 pub const VENDOR_ID: u16 = 0x291D;
 /// USB product ID shared by V9 PRO / V9 / G9 PRO / S9 PRO receivers.
 pub const PRODUCT_ID: u16 = 0x385D;
+/// USB vendor ID of the headset when plugged in with its own cable (C-Media's generic ID).
+pub const WIRED_VENDOR_ID: u16 = 0x0D8C;
+/// USB product ID of the headset when plugged in with its own cable.
+pub const WIRED_PRODUCT_ID: u16 = 0x0343;
+
+/// How the headset is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Link {
+    /// Through the 2.4 GHz receiver.
+    Wireless,
+    /// Through the headset's USB cable ("sound card" mode). The receiver, if plugged in,
+    /// loses sight of the headset. Compared to [`Link::Wireless`]:
+    /// * the sound mode query is never answered;
+    /// * the answer to a battery query has no charge state (status 0), only the report
+    ///   pushed every ~10 s does;
+    /// * the firmware query always returns the headset version, whatever the target.
+    Wired,
+}
+
+impl Link {
+    pub const ALL: [Link; 2] = [Link::Wireless, Link::Wired];
+
+    /// USB `(vendor, product)` IDs.
+    pub fn usb_ids(self) -> (u16, u16) {
+        match self {
+            Self::Wireless => (VENDOR_ID, PRODUCT_ID),
+            Self::Wired => (WIRED_VENDOR_ID, WIRED_PRODUCT_ID),
+        }
+    }
+
+    /// Identifies a USB device. The wired IDs belong to C-Media, not to MCHOSE, so the
+    /// product string has to match too.
+    pub fn identify(vendor: u16, product: u16, product_name: &str) -> Option<Self> {
+        let link = Self::ALL.into_iter().find(|l| l.usb_ids() == (vendor, product))?;
+        (link == Self::Wireless || product_name.starts_with("MCHOSE")).then_some(link)
+    }
+}
+
+/// Suffix of the USB product string (and ALSA card name) of a wired headset.
+const WIRED_NAME_SUFFIX: &str = " HEADSET";
+
+/// Model name shared by both links: "MCHOSE V9 PRO HEADSET" → "MCHOSE V9 PRO".
+pub fn model_name(product_name: &str) -> &str {
+    let name = product_name.trim();
+    name.strip_suffix(WIRED_NAME_SUFFIX).unwrap_or(name)
+}
+
+/// USB product string (and ALSA card name) of a model on the given link.
+pub fn product_name(model: &str, link: Link) -> String {
+    match link {
+        Link::Wireless => model.to_string(),
+        Link::Wired => format!("{model}{WIRED_NAME_SUFFIX}"),
+    }
+}
 
 /// Input + output report used for commands, responses and spontaneous notifications.
 pub const REPORT_COMMAND: u8 = 0x55;
 /// Feature report used to query firmware versions.
 pub const REPORT_FIRMWARE: u8 = 0xAA;
-/// Output report that carries firmware-update payloads. Never used by this crate.
+/// Output report that carries firmware-update payloads (see [`crate::firmware`]).
 pub const REPORT_OTA_DATA: u8 = 0x41;
 
 /// Payload length of the vendor reports (without the report ID byte).
@@ -36,12 +92,16 @@ pub mod cmd {
     pub const MODE_SET: u8 = 0x21;
     /// Query battery: `[0x65, 0x01]`. Response: `[0x65, level, status]`.
     pub const BATTERY: u8 = 0x65;
+    /// Enter firmware-update mode: `[0x55, target]`.
+    pub const OTA_ENTER: u8 = 0x55;
     /// Firmware query sub-command inside feature report 0xAA: `[0x01, target]`.
     pub const FIRMWARE: u8 = 0x01;
 }
 
 /// Battery status byte values.
 pub mod battery_status {
+    /// Answer to an explicit query over the cable: the level is valid, the state is not.
+    pub const UNSPECIFIED: u8 = 0x00;
     pub const DISCHARGING: u8 = 0x02;
     pub const CHARGING: u8 = 0x03;
     pub const FULL: u8 = 0x04;
@@ -131,6 +191,17 @@ pub struct BatteryStatus {
     pub raw_status: u8,
 }
 
+impl BatteryStatus {
+    /// Fills in the charge state missing from query answers over the cable with the last
+    /// one the headset reported — or "charging", since the cable is feeding it.
+    pub fn or_charge(mut self, last: Option<ChargeState>) -> Self {
+        if self.raw_status == battery_status::UNSPECIFIED {
+            self.charge = last.unwrap_or(ChargeState::Charging);
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FirmwareTarget {
@@ -155,6 +226,12 @@ pub struct FirmwareVersion {
 }
 
 impl FirmwareVersion {
+    /// Parses the four-digit notation used everywhere by MCHOSE ("0013", "1015").
+    pub fn parse(s: &str) -> Option<Self> {
+        let digits: Vec<u8> = s.chars().map(|c| c.to_digit(10).map(|d| d as u8)).collect::<Option<_>>()?;
+        Some(Self { raw: digits.try_into().ok()? })
+    }
+
     /// Numeric value as the official app computes it: the four bytes are printed as
     /// decimal numbers, concatenated, and parsed back (`[0,0,0,8]` → "0008" → 8).
     pub fn value(&self) -> u32 {
@@ -214,6 +291,46 @@ pub fn battery_query_frame() -> [u8; FRAME_LEN] {
 /// GET_FEATURE on report 0xAA will return.
 pub fn firmware_query_frame(target: FirmwareTarget) -> [u8; FRAME_LEN] {
     frame(REPORT_FIRMWARE, &[cmd::FIRMWARE, target as u8])
+}
+
+/// Output frame that puts a target in firmware-update mode. The target numbering is the
+/// opposite of the one used by the version query: 0 = receiver, 1 = headset.
+pub fn ota_enter_frame(target: FirmwareTarget) -> [u8; FRAME_LEN] {
+    let target = match target {
+        FirmwareTarget::Receiver => 0,
+        FirmwareTarget::Headset => 1,
+    };
+    frame(REPORT_COMMAND, &[cmd::OTA_ENTER, target])
+}
+
+/// Output frame with the next (at most [`PAYLOAD_LEN`]) bytes of a firmware image.
+pub fn ota_data_frame(chunk: &[u8]) -> [u8; FRAME_LEN] {
+    frame(REPORT_OTA_DATA, chunk)
+}
+
+/// Firmware-update notifications (input report 0x55).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtaStatus {
+    /// Update mode entered, data may be sent.
+    Ready,
+    /// The device asks to hold the data back...
+    Pause,
+    /// ...and to continue.
+    Resume,
+    /// Image received and accepted.
+    Succeeded,
+    Failed,
+}
+
+pub fn parse_ota_status(frame: &[u8]) -> Option<OtaStatus> {
+    match frame {
+        [REPORT_COMMAND, 0x02, 0x01, 0x00, ..] => Some(OtaStatus::Ready),
+        [REPORT_COMMAND, 0x60, 0xFF, ..] => Some(OtaStatus::Pause),
+        [REPORT_COMMAND, 0x60, 0x00, ..] => Some(OtaStatus::Resume),
+        [REPORT_COMMAND, 0x01, 0x01, 0x00, ..] => Some(OtaStatus::Succeeded),
+        [REPORT_COMMAND, 0x01, 0x00, 0x00, ..] => Some(OtaStatus::Failed),
+        _ => None,
+    }
 }
 
 /// Parse the GET_FEATURE answer of report 0xAA (frame includes the report ID).
@@ -319,6 +436,48 @@ mod tests {
     }
 
     #[test]
+    fn wired_battery_answers_keep_the_last_charge_state() {
+        let parse = |status| match parse_input(&[0x55, 0x65, 100, status]) {
+            Some(InputReport::Battery(b)) => b,
+            other => panic!("unexpected {other:?}"),
+        };
+        // Answer to a query, then the spontaneous report of a wired V9 PRO.
+        assert_eq!(parse(0x00).or_charge(None).charge, ChargeState::Charging);
+        assert_eq!(parse(0x00).or_charge(Some(ChargeState::Full)).charge, ChargeState::Full);
+        assert_eq!(parse(0x04).or_charge(Some(ChargeState::Charging)).charge, ChargeState::Full);
+    }
+
+    #[test]
+    fn identifies_links() {
+        assert_eq!(Link::identify(0x291D, 0x385D, "MCHOSE V9 PRO"), Some(Link::Wireless));
+        assert_eq!(Link::identify(0x0D8C, 0x0343, "MCHOSE V9 PRO HEADSET"), Some(Link::Wired));
+        // Same generic C-Media IDs, some other brand.
+        assert_eq!(Link::identify(0x0D8C, 0x0343, "USB Audio Device"), None);
+        assert_eq!(Link::identify(0x0D8C, 0x0001, "MCHOSE V9 PRO HEADSET"), None);
+
+        assert_eq!(model_name("MCHOSE V9 PRO HEADSET"), "MCHOSE V9 PRO");
+        assert_eq!(model_name("MCHOSE V9 PRO"), "MCHOSE V9 PRO");
+        assert_eq!(product_name("MCHOSE V9 PRO", Link::Wired), "MCHOSE V9 PRO HEADSET");
+    }
+
+    #[test]
+    fn ota_frames_match_the_official_updater() {
+        assert_eq!(&ota_enter_frame(FirmwareTarget::Receiver)[..4], &[0x55, 0x55, 0x00, 0x00]);
+        assert_eq!(&ota_enter_frame(FirmwareTarget::Headset)[..4], &[0x55, 0x55, 0x01, 0x00]);
+        let f = ota_data_frame(&[1, 2, 3]);
+        assert_eq!(f.len(), 64);
+        assert_eq!(&f[..5], &[0x41, 1, 2, 3, 0]);
+
+        assert_eq!(parse_ota_status(&[0x55, 2, 1, 0, 9]), Some(OtaStatus::Ready));
+        assert_eq!(parse_ota_status(&[0x55, 0x60, 0xFF]), Some(OtaStatus::Pause));
+        assert_eq!(parse_ota_status(&[0x55, 0x60, 0x00]), Some(OtaStatus::Resume));
+        assert_eq!(parse_ota_status(&[0x55, 1, 1, 0]), Some(OtaStatus::Succeeded));
+        assert_eq!(parse_ota_status(&[0x55, 1, 0, 0]), Some(OtaStatus::Failed));
+        assert_eq!(parse_ota_status(&[0x55, 0x65, 100, 3]), None);
+        assert_eq!(parse_ota_status(&[0x41, 1, 1, 0]), None);
+    }
+
+    #[test]
     fn unknown_reports_are_passed_through() {
         let f = [0x06, 0x01, 0x00];
         assert_eq!(parse_input(&f), Some(InputReport::Other { report_id: 6, payload: vec![1, 0] }));
@@ -330,6 +489,11 @@ mod tests {
         let v = parse_firmware_frame(&f).unwrap();
         assert_eq!(v.to_string(), "0029");
         assert_eq!(v.value(), 29);
+        assert_eq!(FirmwareVersion::parse("0029"), Some(v));
+        assert_eq!(FirmwareVersion::parse("1015").unwrap().value(), 1015);
+        for bad in ["", "29", "00029", "00x9"] {
+            assert_eq!(FirmwareVersion::parse(bad), None);
+        }
         assert!(parse_firmware_frame(&[0xAA, 0x02, 0, 0, 0, 8]).is_none());
     }
 

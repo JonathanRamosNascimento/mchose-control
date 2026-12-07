@@ -6,12 +6,13 @@ use mchose_core::config::AppConfig;
 use mchose_core::device::{Error, Headset};
 use mchose_core::dsp::pipewire::{self, Service};
 use mchose_core::dsp::settings::{EQ_FREQS, EQ_MAX_DB, EQ_MIN_DB};
-use mchose_core::{ChargeState, FirmwareTarget, SoundMode, hidraw, protocol};
+use mchose_core::firmware::{Catalog, Model};
+use mchose_core::{ChargeState, FirmwareTarget, Link, SoundMode, hidraw, protocol};
 
 const TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Parser)]
-#[command(name = "mchose", version, about = "Controle de headsets MCHOSE (receptor C-Media 291d:385d) no Linux")]
+#[command(name = "mchose", version, about = "Controle de headsets MCHOSE (receptor 2.4 GHz ou cabo USB) no Linux")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -29,8 +30,12 @@ enum Cmd {
     /// Lê ou define o modo de som (game1 | game2 | music)
     Mode { mode: Option<String> },
     /// Versões de firmware do headset e do receptor
-    Firmware,
-    /// Lista os receptores encontrados
+    Firmware {
+        /// Consulta no servidor da MCHOSE se há versões novas (a instalação é feita pelo app)
+        #[arg(long)]
+        check: bool,
+    },
+    /// Lista os receptores e headsets no cabo encontrados
     List,
     /// Acompanha notificações do headset em tempo real
     Listen {
@@ -98,22 +103,22 @@ fn main() -> ExitCode {
                 Ok(())
             }),
         },
-        Cmd::Firmware => with_device(|d| {
-            for t in [FirmwareTarget::Receiver, FirmwareTarget::Headset] {
-                match d.read_firmware(t) {
-                    Ok(v) => println!("{:<9} {v}", label_target(t)),
-                    Err(e) => println!("{:<9} erro: {e}", label_target(t)),
-                }
-            }
-            Ok(())
-        }),
+        Cmd::Firmware { check } => with_device(|d| firmware(d, check)),
         Cmd::List => {
             let list = hidraw::enumerate();
             if list.is_empty() {
-                println!("nenhum receptor encontrado");
+                println!("nenhum headset ou receptor encontrado");
             }
             for d in list {
-                println!("{}  {} {}  serial={}  {}", d.devnode.display(), d.manufacturer, d.product, d.serial, d.phys);
+                println!(
+                    "{}  {} {}  [{}]  serial={}  {}",
+                    d.devnode.display(),
+                    d.manufacturer,
+                    d.product,
+                    label_link(d.link),
+                    d.serial,
+                    d.phys
+                );
             }
             Ok(())
         }
@@ -144,6 +149,37 @@ fn label_target(t: FirmwareTarget) -> &'static str {
         FirmwareTarget::Headset => "headset",
         FirmwareTarget::Receiver => "receptor",
     }
+}
+
+fn label_link(l: Link) -> &'static str {
+    match l {
+        Link::Wireless => "2.4 GHz",
+        Link::Wired => "cabo USB",
+    }
+}
+
+fn firmware(d: &Headset, check: bool) -> Result<(), Error> {
+    let model = Model::find(&d.info().product);
+    let catalog = if check { Some(Catalog::fetch()?) } else { None };
+    for t in [FirmwareTarget::Receiver, FirmwareTarget::Headset] {
+        let installed = match d.read_firmware(t) {
+            Ok(v) => v,
+            Err(e) => {
+                println!("{:<9} erro: {e}", label_target(t));
+                continue;
+            }
+        };
+        let news = match (&catalog, model) {
+            (None, _) => String::new(),
+            (Some(_), None) => "  sem atualização por USB para este modelo".into(),
+            (Some(c), Some(m)) => match c.update_for(m, t, installed)? {
+                None => "  ✔ atualizado".into(),
+                Some(r) => format!("  ↑ {} disponível — instale pelo app MCHOSE Control", r.version),
+            },
+        };
+        println!("{:<9} {installed}{news}", label_target(t));
+    }
+    Ok(())
 }
 
 fn with_device(f: impl FnOnce(&Headset) -> Result<(), Error>) -> Result<(), String> {
@@ -197,7 +233,8 @@ fn status(json: bool) -> Result<(), String> {
                 out["battery"] = serde_json::to_value(bat).unwrap();
                 out["mode"] = serde_json::to_value(mode.map(|m| m.id())).unwrap();
             } else {
-                println!("● {} {}  ({})", info.manufacturer, info.product, info.devnode.display());
+                let link = label_link(info.link);
+                println!("● {} {}  ({link} · {})", info.manufacturer, info.product, info.devnode.display());
                 println!(
                     "  firmware   receptor {}  ·  headset {}",
                     rx.map_or("?".into(), |v| v.to_string()),
@@ -211,7 +248,8 @@ fn status(json: bool) -> Result<(), String> {
                     Some(b) => print_battery(&b),
                     None => println!("sem resposta"),
                 }
-                println!("  modo       {}", mode.map_or("—".to_string(), |m| m.to_string()));
+                let no_mode = if info.link == Link::Wired { "não informado pelo cabo USB" } else { "—" };
+                println!("  modo       {}", mode.map_or(no_mode.to_string(), |m| m.to_string()));
             }
         }
         Err(e) => {
@@ -237,7 +275,9 @@ fn listen(raw: bool) -> Result<(), String> {
     with_device(|d| {
         println!("ouvindo {} — Ctrl+C para sair", d.info().devnode.display());
         d.send_battery_query()?;
-        d.send_mode_query()?;
+        if d.info().link == Link::Wireless {
+            d.send_mode_query()?;
+        }
         let start = Instant::now();
         loop {
             let t = start.elapsed().as_secs_f32();
@@ -248,6 +288,7 @@ fn listen(raw: bool) -> Result<(), String> {
             } else if let Some(r) = d.next_report(Duration::from_secs(1))? {
                 match r {
                     protocol::InputReport::Battery(b) => {
+                        let b = b.or_charge(None);
                         print!("[{t:8.3}] bateria  ");
                         print_battery(&b);
                     }
@@ -282,7 +323,7 @@ fn apply_dsp(cfg: &AppConfig) -> Result<(), String> {
     let card = nodes.sink.as_ref().map(|n| n.card_name.as_str());
     svc.write_config(&pipewire::render_dsp_config(&cfg.dsp, card)).map_err(|e| e.to_string())?;
     if svc.is_active() {
-        pipewire::LiveControl::new(pipewire::DSP_NODE).push(cfg.dsp.controls(pipewire::SAMPLE_RATE));
+        pipewire::LiveControl::new(pipewire::DSP_NODES).push(cfg.dsp.controls(pipewire::SAMPLE_RATE));
         std::thread::sleep(Duration::from_millis(200));
     }
     Ok(())

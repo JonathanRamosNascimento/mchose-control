@@ -98,7 +98,7 @@ fn build_window(app: &adw::Application) {
 
     let perm_banner = adw::Banner::builder()
         .title(
-            "O receptor foi encontrado, mas o sistema não permite acessá-lo. Permita uma vez para ver bateria e modos.",
+            "O headset foi encontrado, mas o sistema não permite acessá-lo. Permita uma vez para ver bateria e modos.",
         )
         .button_label("Permitir acesso")
         .revealed(false)
@@ -168,6 +168,9 @@ fn build_window(app: &adw::Application) {
 
     let c = ctl.clone();
     window.connect_close_request(move |_| {
+        if c.update.borrow().running() {
+            return glib::Propagation::Stop;
+        }
         c.save_now();
         glib::Propagation::Proceed
     });
@@ -194,6 +197,9 @@ fn install_app_actions(app: &adw::Application, window: &adw::ApplicationWindow, 
     let a = app.clone();
     let c = ctl.clone();
     quit.connect_activate(move |_, _| {
+        if c.update.borrow().running() {
+            return;
+        }
         c.save_now();
         a.quit();
     });
@@ -209,7 +215,8 @@ fn show_about(window: &adw::ApplicationWindow) {
         .version(env!("CARGO_PKG_VERSION"))
         .license_type(gtk::License::Gpl30)
         .comments(
-            "Controle no Linux para headsets MCHOSE com receptor C-Media 2.4 GHz (V9 PRO, V9, G9 PRO, S9 PRO).\n\n\
+            "Controle no Linux para headsets MCHOSE com receptor C-Media 2.4 GHz (V9 PRO, V9, G9 PRO, S9 PRO), \
+             também pelo cabo USB.\n\n\
              Bateria, modos de som e firmware via protocolo HID obtido por engenharia reversa do MCHOSE HUB; \
              equalizador, efeitos e microfone limpo processados pelo PipeWire.",
         )

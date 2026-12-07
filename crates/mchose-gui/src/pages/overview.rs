@@ -162,17 +162,16 @@ pub fn build(ctl: &Rc<Controller>) -> Overview {
 
     // --------------------------------------------------------------- info group
     let info_group = adw::PreferencesGroup::builder().title("Informações").build();
-    let (r_rx, v_rx) = info_row("Firmware do receptor");
-    let (r_hs, v_hs) = info_row("Firmware do headset");
     let (r_sn, v_sn) = info_row("Número de série");
     let (r_port, v_port) = info_row("Conexão");
-    for r in [&r_rx, &r_hs, &r_sn, &r_port] {
+    for r in [&r_sn, &r_port] {
         info_group.add(r);
     }
 
     let right = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(22).hexpand(true).build();
     right.append(&mode_panel);
     right.append(&vol_group);
+    right.append(&super::firmware::build(ctl));
     right.append(&info_group);
 
     let columns =
@@ -208,13 +207,18 @@ pub fn build(ctl: &Rc<Controller>) -> Overview {
                 _ => return,
             }
             let d = ctl.device.borrow().clone();
-            let product = d.info.as_ref().map(|i| i.product.trim_start_matches("MCHOSE").trim().to_string());
+            let product = d
+                .info
+                .as_ref()
+                .map(|i| protocol::model_name(&i.product).trim_start_matches("MCHOSE").trim().to_string());
             name.set_label(product.as_deref().filter(|p| !p.is_empty()).unwrap_or("Headset"));
             let awake = d.headset_awake();
+            let wired = d.wired();
             art.set_lit(awake);
             match d.conn {
-                Conn::Searching => pill.set(PillKind::Neutral, "Receptor não encontrado"),
+                Conn::Searching => pill.set(PillKind::Neutral, "Headset não encontrado"),
                 Conn::Denied => pill.set(PillKind::Error, "Sem permissão de acesso"),
+                Conn::Connected if wired => pill.set(PillKind::Ok, "Conectado · cabo USB"),
                 Conn::Connected => match d.battery {
                     None => pill.set(PillKind::Ok, "Receptor conectado"),
                     Some(b) if b.asleep => pill.set(PillKind::Warn, "Headset desligado ou em repouso"),
@@ -234,17 +238,23 @@ pub fn build(ctl: &Rc<Controller>) -> Overview {
                 (Conn::Connected, Some(b)) if b.asleep => "Ligue o headset para ver a bateria e trocar o modo.",
                 (Conn::Connected, Some(b)) if b.charge == ChargeState::Charging => "Carregando pelo USB-C",
                 (Conn::Connected, Some(b)) if b.level <= 15 => "Bateria baixa — conecte o carregador",
-                (Conn::Searching, _) => "Conecte o receptor 2.4 GHz em uma porta USB.",
+                (Conn::Searching, _) => "Conecte o receptor 2.4 GHz ou o cabo USB do headset.",
                 _ => "",
             });
             charge_hint.set_visible(!charge_hint.label().is_empty());
 
             for (m, t) in &tiles {
                 t.set_active(d.mode == Some(*m));
-                t.set_sensitive(awake);
+                t.set_sensitive(awake && !wired);
             }
             let old_fw = d.fw_receiver.filter(|v| v.value() < protocol::MIN_RECEIVER_FW_FOR_FEATURES);
-            if let Some(v) = old_fw {
+            if wired {
+                mode_hint.set_label(
+                    "Pelo cabo USB o headset não informa o modo de som. Para trocar, dê três cliques no botão \
+                     liga/desliga do fone.",
+                );
+                mode_hint.set_visible(true);
+            } else if let Some(v) = old_fw {
                 mode_hint.set_label(&format!(
                     "O receptor está com firmware {v}. Bateria e modos de som exigem firmware 0008 ou superior \
                      (atualizável pelo MCHOSE HUB oficial)."
@@ -254,9 +264,6 @@ pub fn build(ctl: &Rc<Controller>) -> Overview {
                 mode_hint.set_visible(false);
             }
 
-            let fmt = |v: Option<mchose_core::FirmwareVersion>| v.map_or("—".to_string(), |v| v.to_string());
-            v_rx.set_label(&fmt(d.fw_receiver));
-            v_hs.set_label(&fmt(d.fw_headset));
             v_sn.set_label(d.info.as_ref().map_or("—", |i| i.serial.as_str()));
             v_port.set_label(&match &d.info {
                 Some(i) => format!("{} · {}", i.devnode.display(), i.phys.split('/').next().unwrap_or("")),

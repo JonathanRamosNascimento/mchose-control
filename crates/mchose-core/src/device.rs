@@ -8,15 +8,22 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::firmware::{self, Image};
 use crate::hidraw::{self, DeviceInfo, Hidraw};
-use crate::protocol::{self, BatteryStatus, FirmwareTarget, FirmwareVersion, InputReport, SoundMode};
+use crate::protocol::{self, BatteryStatus, FirmwareTarget, FirmwareVersion, InputReport, Link, SoundMode};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("nenhum receptor MCHOSE encontrado")]
+    #[error("nenhum headset ou receptor MCHOSE encontrado")]
     NoDevice,
     #[error("sem permissão para abrir {0} (instale a regra udev)")]
     PermissionDenied(PathBuf),
+    #[error("o headset está em uso por outro programa do MCHOSE Control")]
+    Busy,
+    #[error("não disponível com o headset no cabo USB: {0}")]
+    NotOverCable(&'static str),
+    #[error(transparent)]
+    Firmware(#[from] firmware::Error),
     #[error("tempo esgotado aguardando resposta: {0}")]
     Timeout(&'static str),
     #[error("resposta inválida do dispositivo: {0}")]
@@ -27,7 +34,7 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Synchronous handle to one receiver.
+/// Synchronous handle to one receiver or wired headset.
 pub struct Headset {
     hid: Hidraw,
     info: DeviceInfo,
@@ -36,14 +43,23 @@ pub struct Headset {
 impl Headset {
     pub fn open(info: DeviceInfo) -> Result<Self> {
         match Hidraw::open(&info.devnode) {
-            Ok(hid) => Ok(Self { hid, info }),
+            Ok(hid) => {
+                // Fails while another process is updating the firmware.
+                if hid.try_lock(false)? { Ok(Self { hid, info }) } else { Err(Error::Busy) }
+            }
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(Error::PermissionDenied(info.devnode.clone())),
             Err(e) => Err(e.into()),
         }
     }
 
+    /// Opens the wired headset if there is one, the receiver otherwise.
     pub fn open_first() -> Result<Self> {
         let info = hidraw::enumerate().into_iter().next().ok_or(Error::NoDevice)?;
+        Self::open(info)
+    }
+
+    fn open_receiver() -> Result<Self> {
+        let info = hidraw::enumerate().into_iter().find(|d| d.link == Link::Wireless).ok_or(Error::NoDevice)?;
         Self::open(info)
     }
 
@@ -63,8 +79,12 @@ impl Headset {
         Ok(self.hid.write(&protocol::mode_set_frame(mode))?)
     }
 
-    /// Reads a firmware version through feature report 0xAA (blocks ~300 ms).
+    /// Reads a firmware version through feature report 0xAA (blocks ~300 ms). A wired
+    /// headset only knows its own: the receiver's comes from the receiver, if plugged in.
     pub fn read_firmware(&self, target: FirmwareTarget) -> Result<FirmwareVersion> {
+        if self.info.link == Link::Wired && target == FirmwareTarget::Receiver {
+            return Self::open_receiver()?.read_firmware(target);
+        }
         self.hid.set_feature(&protocol::firmware_query_frame(target))?;
         thread::sleep(Duration::from_millis(protocol::FIRMWARE_READ_DELAY_MS));
         let frame = self.hid.get_feature(protocol::REPORT_FIRMWARE, protocol::FRAME_LEN)?;
@@ -106,13 +126,16 @@ impl Headset {
     pub fn battery(&self, timeout: Duration) -> Result<BatteryStatus> {
         self.send_battery_query()?;
         self.wait_for("bateria", timeout, |r| match r {
-            InputReport::Battery(b) => Some(b),
+            InputReport::Battery(b) => Some(b.or_charge(None)),
             _ => None,
         })
     }
 
     /// Returns the raw mode byte together with its decoded value.
     pub fn mode(&self, timeout: Duration) -> Result<(Option<SoundMode>, u8)> {
+        if self.info.link == Link::Wired {
+            return Err(Error::NotOverCable("modo de som"));
+        }
         self.send_mode_query()?;
         self.wait_for("modo de som", timeout, |r| match r {
             InputReport::Mode { mode, raw } => Some((mode, raw)),
@@ -122,9 +145,36 @@ impl Headset {
 
     /// Sets the mode and confirms it by reading it back.
     pub fn set_mode(&self, mode: SoundMode, timeout: Duration) -> Result<Option<SoundMode>> {
+        if self.info.link == Link::Wired {
+            return Err(Error::NotOverCable("modo de som"));
+        }
         self.send_mode_set(mode)?;
         thread::sleep(Duration::from_millis(150));
         Ok(self.mode(timeout)?.0)
+    }
+
+    /// Installs a firmware image (blocks until done, which takes minutes). Like the
+    /// official software, only through the receiver, whatever the target.
+    pub fn install_firmware(&self, image: &Image, progress: impl FnMut(u8)) -> Result<()> {
+        if self.info.link == Link::Wired {
+            return Err(Error::NotOverCable("atualização de firmware"));
+        }
+        let alone = self.hid.try_lock(true)?;
+        let result =
+            if alone { firmware::install(&self.hid, image, progress).map_err(Error::from) } else { Err(Error::Busy) };
+        // Even a failed upgrade may have dropped the shared lock.
+        self.hid.try_lock(false)?;
+        result
+    }
+}
+
+impl firmware::Transport for Hidraw {
+    fn write(&self, frame: &[u8]) -> io::Result<()> {
+        Hidraw::write(self, frame)
+    }
+
+    fn read(&self, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
+        self.read_timeout(timeout.as_millis().min(i32::MAX as u128) as i32)
     }
 }
 
@@ -135,18 +185,22 @@ pub enum Command {
     Refresh,
     ReadBattery,
     SetMode(SoundMode),
+    /// Installs a validated firmware image. The monitor does nothing else (shutting down
+    /// included) until it ends with [`Event::UpdateFinished`].
+    InstallFirmware(Image),
     Shutdown,
 }
 
 /// Notifications produced by the [`Monitor`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    /// No receiver plugged in.
+    /// Neither a receiver nor a wired headset plugged in.
     Searching,
-    /// Receiver found, but the hidraw node is not accessible.
+    /// Device found, but the hidraw node is not accessible.
     PermissionDenied {
         devnode: PathBuf,
     },
+    /// Also sent without a previous `Disconnected` when the headset moves to the cable.
     Connected(DeviceInfo),
     Disconnected,
     Firmware {
@@ -155,6 +209,12 @@ pub enum Event {
     },
     Battery(BatteryStatus),
     Mode(Option<SoundMode>),
+    /// Firmware update progress, in percent.
+    UpdateProgress(u8),
+    UpdateFinished {
+        target: FirmwareTarget,
+        result: std::result::Result<(), String>,
+    },
     Error(String),
 }
 
@@ -192,9 +252,14 @@ impl Drop for Monitor {
     }
 }
 
+/// Delay before retrying a node that was just created: udev opens it up a moment later.
+const ACCESS_RETRY: Duration = Duration::from_millis(400);
+
 enum Exit {
     Shutdown,
     Lost,
+    /// The headset was plugged in by cable: the receiver no longer reaches it.
+    MovedToCable,
 }
 
 fn run(rx: mpsc::Receiver<Command>, sink: impl Fn(Event)) {
@@ -202,10 +267,13 @@ fn run(rx: mpsc::Receiver<Command>, sink: impl Fn(Event)) {
     enum Last {
         None,
         Searching,
+        /// Access refused once, not reported yet.
+        Refused,
         Denied,
     }
     let mut last = Last::None;
     loop {
+        let mut wait = SCAN_INTERVAL;
         match hidraw::enumerate().into_iter().next() {
             None => {
                 if last != Last::Searching {
@@ -216,16 +284,19 @@ fn run(rx: mpsc::Receiver<Command>, sink: impl Fn(Event)) {
             Some(info) => match Headset::open(info.clone()) {
                 Ok(dev) => {
                     sink(Event::Connected(info));
-                    let exit = session(&dev, &rx, &sink);
-                    sink(Event::Disconnected);
                     last = Last::None;
-                    if matches!(exit, Exit::Shutdown) {
-                        return;
+                    match session(&dev, &rx, &sink) {
+                        Exit::Shutdown => return,
+                        Exit::Lost => sink(Event::Disconnected),
+                        Exit::MovedToCable => {}
                     }
                     continue;
                 }
                 Err(Error::PermissionDenied(devnode)) => {
-                    if last != Last::Denied {
+                    if last != Last::Refused && last != Last::Denied {
+                        last = Last::Refused;
+                        wait = ACCESS_RETRY;
+                    } else if last == Last::Refused {
                         sink(Event::PermissionDenied { devnode });
                         last = Last::Denied;
                     }
@@ -234,16 +305,22 @@ fn run(rx: mpsc::Receiver<Command>, sink: impl Fn(Event)) {
             },
         }
         // Idle: wait for the next scan, but stay responsive to Shutdown.
-        match rx.recv_timeout(SCAN_INTERVAL) {
+        match rx.recv_timeout(wait) {
             Ok(Command::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Ok(Command::InstallFirmware(image)) => {
+                sink(Event::UpdateFinished { target: image.target, result: Err(Error::NoDevice.to_string()) });
+            }
             _ => {}
         }
     }
 }
 
 fn session(dev: &Headset, rx: &mpsc::Receiver<Command>, sink: &impl Fn(Event)) -> Exit {
+    let wired = dev.info().link == Link::Wired;
     let mut headset_fw_known = false;
     let mut asleep = false;
+    let mut last_charge = None;
+    let mut next_scan = Instant::now() + SCAN_INTERVAL;
     let mut next_poll = Instant::now();
     let mut pending_mode_query: Option<Instant> = None;
 
@@ -253,6 +330,8 @@ fn session(dev: &Headset, rx: &mpsc::Receiver<Command>, sink: &impl Fn(Event)) -
                 sink(Event::Firmware { target, version });
                 Ok(())
             }
+            // Over the cable this is asked to a receiver that may well be unplugged.
+            Err(_) if wired && target == FirmwareTarget::Receiver => Ok(()),
             Err(Error::Io(e)) if is_gone(&e) => Err(Exit::Lost),
             Err(e) => {
                 log::warn!("firmware {target}: {e}");
@@ -264,10 +343,11 @@ fn session(dev: &Headset, rx: &mpsc::Receiver<Command>, sink: &impl Fn(Event)) -
     if read_fw(FirmwareTarget::Receiver).is_err() {
         return Exit::Lost;
     }
-    let initial = dev.send_mode_query();
-    if let Err(Error::Io(e)) = initial {
-        if is_gone(&e) {
-            return Exit::Lost;
+    if !wired {
+        if let Err(Error::Io(e)) = dev.send_mode_query() {
+            if is_gone(&e) {
+                return Exit::Lost;
+            }
         }
     }
 
@@ -284,9 +364,17 @@ fn session(dev: &Headset, rx: &mpsc::Receiver<Command>, sink: &impl Fn(Event)) -
                     }
                     headset_fw_known = false;
                     next_poll = Instant::now();
-                    pending_mode_query = Some(Instant::now());
+                    pending_mode_query = (!wired).then(Instant::now);
+                }
+                Ok(Command::InstallFirmware(image)) => {
+                    let result = dev.install_firmware(&image, |p| sink(Event::UpdateProgress(p)));
+                    sink(Event::UpdateFinished { target: image.target, result: result.map_err(|e| e.to_string()) });
+                    // Whatever was updated restarts: read everything again.
+                    headset_fw_known = false;
+                    next_poll = Instant::now();
                 }
                 Ok(Command::ReadBattery) => next_poll = Instant::now(),
+                Ok(Command::SetMode(_)) if wired => {}
                 Ok(Command::SetMode(m)) => {
                     if let Err(e) = dev.send_mode_set(m) {
                         sink(Event::Error(e.to_string()));
@@ -298,6 +386,12 @@ fn session(dev: &Headset, rx: &mpsc::Receiver<Command>, sink: &impl Fn(Event)) -
         }
 
         let now = Instant::now();
+        if !wired && now >= next_scan {
+            if hidraw::enumerate().first().is_some_and(|d| d.link == Link::Wired) {
+                return Exit::MovedToCable;
+            }
+            next_scan = now + SCAN_INTERVAL;
+        }
         if now >= next_poll {
             if let Err(Error::Io(e)) = dev.send_battery_query() {
                 if is_gone(&e) {
@@ -313,6 +407,8 @@ fn session(dev: &Headset, rx: &mpsc::Receiver<Command>, sink: &impl Fn(Event)) -
 
         match dev.next_report(Duration::from_millis(100)) {
             Ok(Some(InputReport::Battery(b))) => {
+                let b = b.or_charge(last_charge);
+                last_charge = Some(b.charge);
                 let woke = asleep && !b.asleep;
                 asleep = b.asleep;
                 sink(Event::Battery(b));

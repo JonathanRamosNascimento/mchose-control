@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="Controle de headsets MCHOSE (V9 PRO, V9, G9 PRO, S9 PRO): bateria, modos, EQ e microfone limpo"
 arch=('x86_64' 'aarch64')
 license=('GPL-3.0-or-later')
-depends=('gtk4' 'libadwaita' 'pipewire' 'pipewire-audio' 'wireplumber' 'polkit')
+depends=('gtk4' 'libadwaita' 'pipewire' 'pipewire-audio' 'wireplumber' 'polkit' 'curl')
 makedepends=('cargo' 'glib2')
 options=('!lto')
 

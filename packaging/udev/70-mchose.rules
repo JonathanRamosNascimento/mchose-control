@@ -1,4 +1,7 @@
 # MCHOSE headsets with the C-Media 2.4 GHz receiver (V9 PRO / V9 / G9 PRO / S9 PRO)
 # Grants the logged-in desktop user access to the vendor HID interface
-# (battery, sound mode, firmware info). No other permissions are changed.
+# (battery, sound mode, firmware). No other permissions are changed.
+# 2.4 GHz receiver
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="291d", ATTRS{idProduct}=="385d", TAG+="uaccess"
+# Headset plugged in by USB cable (generic C-Media ID, hence the product name check)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0d8c", ATTRS{idProduct}=="0343", ATTRS{product}=="MCHOSE*", TAG+="uaccess"

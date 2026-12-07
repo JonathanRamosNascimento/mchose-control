@@ -4,7 +4,8 @@
 //!
 //! Playback processing runs as a WirePlumber *smart filter*: it is linked in front
 //! of the headset automatically while the headset is present, and disappears from
-//! the path when the receiver is unplugged. The default sink is never changed.
+//! the path when it is unplugged. The receiver and the headset's own USB cable are two
+//! sound cards, so there is one filter for each. The default sink is never changed.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -18,17 +19,23 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::protocol::{self, Link};
+
 use super::settings::{CROSSFEED_DELAY_S, CROSSFEED_LOWPASS_HZ, DspSettings, EQ_FREQS, MicSettings};
 
 pub const SAMPLE_RATE: f32 = 48000.0;
 
+/// Playback filter in front of the receiver...
 pub const DSP_NODE: &str = "mchose_dsp";
+/// ...and in front of the headset plugged in by cable.
+pub const DSP_WIRED_NODE: &str = "mchose_dsp_wired";
+pub const DSP_NODES: &[&str] = &[DSP_NODE, DSP_WIRED_NODE];
 pub const DSP_UNIT: &str = "mchose-dsp.service";
 pub const MIC_NODE: &str = "mchose_mic";
 pub const MIC_UNIT: &str = "mchose-mic.service";
-const DEFAULT_CARD: &str = "MCHOSE V9 PRO";
+const DEFAULT_MODEL: &str = "MCHOSE V9 PRO";
 
-/// A PipeWire node that belongs to the headset receiver.
+/// A PipeWire node that belongs to the receiver or to the wired headset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeInfo {
     pub id: u32,
@@ -47,7 +54,8 @@ fn run(cmd: &str, args: &[&str]) -> io::Result<std::process::Output> {
     Command::new(cmd).args(args).stdin(Stdio::null()).output()
 }
 
-/// Finds the ALSA sink/source of the receiver by USB vendor/product id.
+/// Finds the ALSA sink/source of the headset by USB vendor/product id. Like
+/// [`crate::hidraw::enumerate`], the cable wins over the receiver.
 pub fn find_hw_nodes() -> HwNodes {
     let Ok(out) = run("pw-dump", &["--no-colors"]) else {
         return HwNodes::default();
@@ -55,16 +63,26 @@ pub fn find_hw_nodes() -> HwNodes {
     let Ok(Value::Array(objs)) = serde_json::from_slice::<Value>(&out.stdout) else {
         return HwNodes::default();
     };
+    [Link::Wired, Link::Wireless]
+        .into_iter()
+        .map(|link| hw_nodes_of(&objs, link))
+        .find(|n| *n != HwNodes::default())
+        .unwrap_or_default()
+}
+
+/// Picks the nodes of one link out of a `pw-dump`.
+fn hw_nodes_of(objs: &[Value], link: Link) -> HwNodes {
     let props = |o: &Value| o.pointer("/info/props").cloned().unwrap_or(Value::Null);
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let id = |v: &Value, k: &str| u16::from_str_radix(s(v, k).trim_start_matches("0x"), 16).unwrap_or(0);
 
     let devices: Vec<u64> = objs
         .iter()
         .filter(|o| o["type"] == "PipeWire:Interface:Device")
         .filter(|o| {
             let p = props(o);
-            s(&p, "device.vendor.id").eq_ignore_ascii_case("0x291d")
-                && s(&p, "device.product.id").eq_ignore_ascii_case("0x385d")
+            let card = s(&p, "api.alsa.card.name");
+            Link::identify(id(&p, "device.vendor.id"), id(&p, "device.product.id"), &card) == Some(link)
         })
         .filter_map(|o| o["id"].as_u64())
         .collect();
@@ -126,9 +144,14 @@ fn spa_str(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Renders the playback DSP (filter-chain smart filter) configuration.
+/// Model name out of the ALSA card name of either link.
+fn model_of(card_name: Option<&str>) -> &str {
+    card_name.map(protocol::model_name).filter(|c| !c.is_empty()).unwrap_or(DEFAULT_MODEL)
+}
+
+/// Renders the playback DSP configuration: one filter-chain smart filter per link.
 pub fn render_dsp_config(s: &DspSettings, card_name: Option<&str>) -> String {
-    let card = card_name.filter(|c| !c.is_empty()).unwrap_or(DEFAULT_CARD);
+    let model = model_of(card_name);
     // Group initial control values per node.
     let mut per_node: BTreeMap<String, Vec<(String, f32)>> = BTreeMap::new();
     for (k, v) in s.controls(SAMPLE_RATE) {
@@ -182,10 +205,13 @@ pub fn render_dsp_config(s: &DspSettings, card_name: Option<&str>) -> String {
     }
 
     let mut c = String::from(CONTEXT_HEADER);
-    let _ = write!(
-        c,
-        r#"context.modules = [
-{BASE_MODULES}    {{ name = libpipewire-module-filter-chain
+    let _ = write!(c, "context.modules = [\n{BASE_MODULES}");
+    for (link, node, title) in
+        [(Link::Wireless, DSP_NODE, "Equalizador"), (Link::Wired, DSP_WIRED_NODE, "Equalizador (cabo)")]
+    {
+        let _ = write!(
+            c,
+            r#"    {{ name = libpipewire-module-filter-chain
         args = {{
             node.description = {desc}
             media.name       = {desc}
@@ -200,32 +226,34 @@ pub fn render_dsp_config(s: &DspSettings, card_name: Option<&str>) -> String {
             audio.channels = 2
             audio.position = [ FL FR ]
             capture.props = {{
-                node.name = "{DSP_NODE}"
+                node.name = "{node}"
                 media.class = Audio/Sink
                 priority.session = 0
                 priority.driver = 0
                 filter.smart = true
-                filter.smart.name = "mchose-dsp"
-                filter.smart.target = {{ api.alsa.card.name = {card_q} media.class = "Audio/Sink" }}
+                filter.smart.name = "{filter}"
+                filter.smart.target = {{ api.alsa.card.name = {card} media.class = "Audio/Sink" }}
             }}
             playback.props = {{
-                node.name = "{DSP_NODE}.output"
+                node.name = "{node}.output"
                 node.passive = true
                 stream.dont-remix = true
             }}
         }}
     }}
-]
 "#,
-        desc = spa_str(&format!("{card} · Equalizador")),
-        card_q = spa_str(card),
-    );
+            desc = spa_str(&format!("{model} · {title}")),
+            filter = node.replace('_', "-"),
+            card = spa_str(&protocol::product_name(model, link)),
+        );
+    }
+    c.push_str("]\n");
     c
 }
 
 /// Renders the microphone processing (WebRTC noise suppression) configuration.
 pub fn render_mic_config(m: &MicSettings, source_node: Option<&str>, card_name: Option<&str>) -> String {
-    let card = card_name.filter(|c| !c.is_empty()).unwrap_or(DEFAULT_CARD);
+    let model = model_of(card_name);
     let target = source_node.map(|n| format!("target.object = {}\n                ", spa_str(n))).unwrap_or_default();
     let b = |v: bool| if v { "true" } else { "false" };
     let mut c = String::from(CONTEXT_HEADER);
@@ -262,7 +290,7 @@ pub fn render_mic_config(m: &MicSettings, source_node: Option<&str>, card_name: 
         agc = b(m.gain_control),
         hp = b(m.high_pass),
         ts = b(m.transient_suppression),
-        desc = spa_str(&format!("{card} · Microfone limpo")),
+        desc = spa_str(&format!("{model} · Microfone limpo")),
     );
     c
 }
@@ -416,14 +444,14 @@ fn systemctl(args: &[&str]) -> io::Result<()> {
 // Live parameter updates
 // ---------------------------------------------------------------------------
 
-/// Pushes control changes to a running filter-chain node without restarting it.
+/// Pushes control changes to running filter-chain nodes without restarting them.
 /// Updates are coalesced so dragging a slider never floods PipeWire.
 pub struct LiveControl {
     tx: mpsc::Sender<Vec<(String, f32)>>,
 }
 
 impl LiveControl {
-    pub fn new(node_name: &'static str) -> Self {
+    pub fn new(node_names: &'static [&'static str]) -> Self {
         let (tx, rx) = mpsc::channel::<Vec<(String, f32)>>();
         thread::Builder::new()
             .name("mchose-pw-control".into())
@@ -444,18 +472,22 @@ impl LiveControl {
                         let _ = write!(body, " {} {v:.6}", spa_str(k));
                     }
                     body.push_str(" ] }");
-                    match run("pw-cli", &["set-param", node_name, "Props", &body]) {
-                        Ok(o) if o.status.success() && !String::from_utf8_lossy(&o.stderr).contains("rror") => {
-                            last_sent.extend(pending);
-                        }
-                        Ok(o) => {
-                            log::debug!("pw-cli set-param failed: {}", String::from_utf8_lossy(&o.stderr));
-                            last_sent.clear();
-                        }
-                        Err(e) => {
-                            log::warn!("pw-cli: {e}");
-                            last_sent.clear();
-                        }
+                    let all_set =
+                        node_names.iter().all(|node| match run("pw-cli", &["set-param", node, "Props", &body]) {
+                            Ok(o) if o.status.success() && !String::from_utf8_lossy(&o.stderr).contains("rror") => true,
+                            Ok(o) => {
+                                log::debug!("pw-cli set-param {node} failed: {}", String::from_utf8_lossy(&o.stderr));
+                                false
+                            }
+                            Err(e) => {
+                                log::warn!("pw-cli: {e}");
+                                false
+                            }
+                        });
+                    if all_set {
+                        last_sent.extend(pending);
+                    } else {
+                        last_sent.clear();
                     }
                 }
             })
@@ -524,6 +556,12 @@ mod tests {
         assert!(
             c.contains(r#"filter.smart.target = { api.alsa.card.name = "MCHOSE V9 PRO" media.class = "Audio/Sink" }"#)
         );
+        assert!(c.contains(
+            r#"filter.smart.target = { api.alsa.card.name = "MCHOSE V9 PRO HEADSET" media.class = "Audio/Sink" }"#
+        ));
+        // Same file whatever the link in use, so moving to the cable changes nothing.
+        assert_eq!(c, render_dsp_config(&s, Some("MCHOSE V9 PRO HEADSET")));
+        assert_eq!(c.matches("libpipewire-module-filter-chain").count(), 2);
         assert!(c.contains("name = eqL2 label = bq_peaking"));
         assert!(c.contains(r#""Gain" = 4.500000"#));
         assert!(c.contains(r#"{ output = "dlL:Out" input = "mixR:In 2" }"#));
@@ -531,6 +569,34 @@ mod tests {
         // Balanced braces / brackets.
         assert_eq!(c.matches('{').count(), c.matches('}').count());
         assert_eq!(c.matches('[').count(), c.matches(']').count());
+    }
+
+    #[test]
+    fn hw_nodes_are_split_by_link() {
+        let device = |id: u32, vid: &str, pid: &str, card: &str| {
+            serde_json::json!({ "id": id, "type": "PipeWire:Interface:Device", "info": { "props": {
+                "device.vendor.id": vid, "device.product.id": pid, "api.alsa.card.name": card } } })
+        };
+        let node = |id: u32, dev: u32, class: &str| {
+            serde_json::json!({ "id": id, "type": "PipeWire:Interface:Node", "info": { "props": {
+                "device.id": dev, "media.class": class, "node.name": format!("node{id}") } } })
+        };
+        let objs = [
+            device(44, "0x291d", "0x385d", "MCHOSE V9 PRO"),
+            device(132, "0x0d8c", "0x0343", "MCHOSE V9 PRO HEADSET"),
+            device(200, "0x0d8c", "0x0343", "Other brand"),
+            node(56, 44, "Audio/Sink"),
+            node(57, 44, "Audio/Source"),
+            node(201, 200, "Audio/Sink"),
+            node(119, 132, "Audio/Sink"),
+            node(114, 132, "Audio/Source"),
+        ];
+        let ids = |link| {
+            let n = hw_nodes_of(&objs, link);
+            (n.sink.map(|n| n.id), n.source.map(|n| n.id))
+        };
+        assert_eq!(ids(Link::Wireless), (Some(56), Some(57)));
+        assert_eq!(ids(Link::Wired), (Some(119), Some(114)));
     }
 
     #[test]

@@ -14,8 +14,9 @@ use mchose_core::config::AppConfig;
 use mchose_core::device::{Command, Event, Monitor};
 use mchose_core::dsp::pipewire::{self, HwNodes, LiveControl, Service, Volume};
 use mchose_core::dsp::{DspSettings, MicSettings};
+use mchose_core::firmware::{self, Catalog, Model, Release};
 use mchose_core::hidraw::DeviceInfo;
-use mchose_core::{BatteryStatus, FirmwareTarget, FirmwareVersion, SoundMode};
+use mchose_core::{BatteryStatus, FirmwareTarget, FirmwareVersion, Link, SoundMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
@@ -29,6 +30,8 @@ pub enum Change {
     Mic,
     Device,
     Volume,
+    /// Firmware catalogue or update progress.
+    Firmware,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -53,6 +56,72 @@ impl DeviceView {
     pub fn headset_awake(&self) -> bool {
         self.conn == Conn::Connected && self.battery.is_some_and(|b| !b.asleep)
     }
+
+    pub fn wired(&self) -> bool {
+        self.info.as_ref().is_some_and(|i| i.link == Link::Wired)
+    }
+
+    fn model(&self) -> Option<&'static Model> {
+        Model::find(&self.info.as_ref()?.product)
+    }
+
+    pub fn firmware(&self, target: FirmwareTarget) -> Option<FirmwareVersion> {
+        match target {
+            FirmwareTarget::Receiver => self.fw_receiver,
+            FirmwareTarget::Headset => self.fw_headset,
+        }
+    }
+
+    /// What keeps a firmware from being installed right now, if anything.
+    pub fn update_blocker(&self, target: FirmwareTarget) -> Option<&'static str> {
+        let (Some(model), Some(installed)) = (self.model(), self.firmware(target)) else {
+            return Some("O dispositivo não está respondendo.");
+        };
+        if !model.can_update(target, installed) {
+            return Some(
+                "A versão instalada é antiga demais para ser atualizada por aqui; use o MCHOSE HUB no Windows.",
+            );
+        }
+        if self.wired() {
+            return Some("Para instalar, tire o cabo USB e use o headset em 2.4 GHz: a gravação passa pelo receptor.");
+        }
+        if target == FirmwareTarget::Headset {
+            match self.battery {
+                Some(b) if b.asleep => return Some("Ligue o headset para instalar."),
+                Some(b) if b.level < firmware::MIN_BATTERY => return Some("Carregue o headset antes de instalar."),
+                None => return Some("Aguardando o headset…"),
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+/// What is known about the updates of one firmware.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UpdateStatus {
+    /// Version not read yet, or catalogue not downloaded.
+    Unknown,
+    /// The model has no firmware that can be updated over USB.
+    Unsupported,
+    UpToDate,
+    Available(Release),
+}
+
+/// Stage of the firmware update in progress.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Update {
+    #[default]
+    Idle,
+    Downloading,
+    Installing(u8),
+    Finished(Result<(), String>),
+}
+
+impl Update {
+    pub fn running(&self) -> bool {
+        matches!(self, Self::Downloading | Self::Installing(_))
+    }
 }
 
 type Listener = Rc<dyn Fn(Change)>;
@@ -72,6 +141,9 @@ pub struct Controller {
     pub volume: Cell<Option<Volume>>,
     pub mic_volume: Cell<Option<Volume>>,
     pending_volume: Cell<Option<(u32, f32)>>,
+    catalog: RefCell<Option<Catalog>>,
+    pub checking_firmware: Cell<bool>,
+    pub update: RefCell<Update>,
     monitor: RefCell<Option<Monitor>>,
     toasts: RefCell<Option<adw::ToastOverlay>>,
     /// Demo mode: synthetic device, nothing is written to disk or to services.
@@ -83,7 +155,7 @@ impl Controller {
         let ctl = Rc::new_cyclic(|me| Self {
             me: me.clone(),
             cfg: RefCell::new(AppConfig::load()),
-            live: LiveControl::new(pipewire::DSP_NODE),
+            live: LiveControl::new(pipewire::DSP_NODES),
             listeners: RefCell::new(Vec::new()),
             syncing: Cell::new(false),
             save_pending: Cell::new(false),
@@ -95,6 +167,9 @@ impl Controller {
             volume: Cell::new(None),
             mic_volume: Cell::new(None),
             pending_volume: Cell::new(None),
+            catalog: RefCell::new(None),
+            checking_firmware: Cell::new(false),
+            update: RefCell::new(Update::Idle),
             monitor: RefCell::new(None),
             toasts: RefCell::new(None),
             demo: crate::debug::demo_enabled(),
@@ -178,17 +253,21 @@ impl Controller {
     }
 
     fn start_demo(&self) {
-        use mchose_core::protocol::{ChargeState, FirmwareVersion};
+        use mchose_core::protocol::{self, ChargeState, FirmwareVersion};
+        let wired = std::env::var_os("MCHOSE_DEMO_WIRED").is_some();
+        let link = if wired { Link::Wired } else { Link::Wireless };
+        let (vendor_id, product_id) = link.usb_ids();
         let info = DeviceInfo {
             devnode: "/dev/hidraw3".into(),
-            vendor_id: mchose_core::protocol::VENDOR_ID,
-            product_id: mchose_core::protocol::PRODUCT_ID,
-            product: "MCHOSE V9 PRO".into(),
+            link,
+            vendor_id,
+            product_id,
+            product: protocol::product_name("MCHOSE V9 PRO", link),
             manufacturer: "C-Media Electronics Inc".into(),
             serial: "0123456789AB".into(),
             phys: "usb-0000:80:14.0-6.1/input0".into(),
         };
-        let charging = std::env::var_os("MCHOSE_DEMO_CHARGING").is_some();
+        let charging = wired || std::env::var_os("MCHOSE_DEMO_CHARGING").is_some();
         for ev in [
             Event::Connected(info),
             Event::Firmware { target: FirmwareTarget::Receiver, version: FirmwareVersion { raw: [0, 0, 0, 8] } },
@@ -199,7 +278,7 @@ impl Controller {
                 asleep: false,
                 raw_status: 2,
             }),
-            Event::Mode(Some(SoundMode::Game1)),
+            Event::Mode((!wired).then_some(SoundMode::Game1)),
         ] {
             self.handle_device_event(ev);
         }
@@ -217,6 +296,22 @@ impl Controller {
     }
 
     fn handle_device_event(&self, ev: Event) {
+        match ev {
+            Event::UpdateProgress(percent) => return self.set_update(Update::Installing(percent)),
+            Event::UpdateFinished { target, result } => {
+                if result.is_ok() {
+                    // Unknown until the device restarts and is read again.
+                    let mut d = self.device.borrow_mut();
+                    match target {
+                        FirmwareTarget::Receiver => d.fw_receiver = None,
+                        FirmwareTarget::Headset => d.fw_headset = None,
+                    }
+                }
+                self.set_update(Update::Finished(result));
+                return self.notify(Change::Device);
+            }
+            _ => {}
+        }
         let mut refresh_nodes = false;
         {
             let mut d = self.device.borrow_mut();
@@ -241,6 +336,7 @@ impl Controller {
                 Event::Firmware { target: FirmwareTarget::Receiver, version } => d.fw_receiver = Some(version),
                 Event::Firmware { target: FirmwareTarget::Headset, version } => d.fw_headset = Some(version),
                 Event::Error(e) => log::warn!("device: {e}"),
+                Event::UpdateProgress(_) | Event::UpdateFinished { .. } => unreachable!("handled above"),
             }
         }
         self.notify(Change::Device);
@@ -274,6 +370,95 @@ impl Controller {
         self.refresh_hw_nodes();
     }
 
+    // ----------------------------------------------------------------- firmware
+
+    pub fn set_update(&self, stage: Update) {
+        *self.update.borrow_mut() = stage;
+        self.notify(Change::Firmware);
+    }
+
+    /// Asks MCHOSE's server which versions are published. Only runs on user request.
+    pub fn check_firmware(&self) {
+        if self.checking_firmware.replace(true) {
+            return;
+        }
+        self.notify(Change::Firmware);
+        let weak = self.weak();
+        glib::spawn_future_local(async move {
+            let res = gio::spawn_blocking(Catalog::fetch).await;
+            let Some(ctl) = weak.upgrade() else { return };
+            ctl.checking_firmware.set(false);
+            match res {
+                Ok(Ok(c)) => *ctl.catalog.borrow_mut() = Some(c),
+                Ok(Err(e)) => ctl.toast(&format!("Atualizações: {e}")),
+                Err(_) => ctl.toast("Falha ao verificar atualizações"),
+            }
+            ctl.notify(Change::Firmware);
+        });
+    }
+
+    pub fn update_status(&self, target: FirmwareTarget) -> UpdateStatus {
+        let d = self.device.borrow();
+        let (Some(catalog), Some(installed)) = (&*self.catalog.borrow(), d.firmware(target)) else {
+            return UpdateStatus::Unknown;
+        };
+        let Some(model) = d.model() else { return UpdateStatus::Unsupported };
+        match catalog.update_for(model, target, installed) {
+            Ok(None) => UpdateStatus::UpToDate,
+            Ok(Some(r)) => UpdateStatus::Available(r),
+            Err(e) => {
+                log::warn!("firmware catalogue: {e}");
+                UpdateStatus::Unknown
+            }
+        }
+    }
+
+    /// Downloads, validates and installs a firmware. Progress is told by [`Self::update`].
+    pub fn install_firmware(&self, release: Release) {
+        let Some(model) = self.device.borrow().model() else { return };
+        if self.update.borrow().running() {
+            return;
+        }
+        self.set_update(Update::Downloading);
+        let weak = self.weak();
+        glib::spawn_future_local(async move {
+            let target = release.target;
+            let res = gio::spawn_blocking(move || release.download(model)).await;
+            let Some(ctl) = weak.upgrade() else { return };
+            let stage = match res {
+                Ok(Ok(_)) if ctl.demo => return ctl.demo_install(target),
+                // The device may have changed while downloading.
+                Ok(Ok(image)) => match ctl.device.borrow().update_blocker(target) {
+                    Some(why) => Update::Finished(Err(why.trim_end_matches('.').into())),
+                    None => {
+                        if let Some(m) = ctl.monitor.borrow().as_ref() {
+                            m.send(Command::InstallFirmware(image));
+                        }
+                        Update::Installing(0)
+                    }
+                },
+                Ok(Err(e)) => Update::Finished(Err(e.to_string())),
+                Err(_) => Update::Finished(Err("falha ao baixar o firmware".into())),
+            };
+            ctl.set_update(stage);
+        });
+    }
+
+    fn demo_install(&self, target: FirmwareTarget) {
+        let weak = self.weak();
+        let percent = Cell::new(0);
+        glib::timeout_add_local(Duration::from_millis(50), move || {
+            let Some(ctl) = weak.upgrade() else { return glib::ControlFlow::Break };
+            percent.set(percent.get() + 1);
+            if percent.get() <= 100 {
+                ctl.handle_device_event(Event::UpdateProgress(percent.get()));
+                return glib::ControlFlow::Continue;
+            }
+            ctl.handle_device_event(Event::UpdateFinished { target, result: Ok(()) });
+            glib::ControlFlow::Break
+        });
+    }
+
     // --------------------------------------------------------- pipewire nodes
 
     pub fn refresh_hw_nodes(&self) {
@@ -289,8 +474,8 @@ impl Controller {
             let (Some(ctl), Ok((nodes, vol, mic, dsp, mic_on))) = (weak.upgrade(), res) else { return };
             let nodes_changed = *ctl.hw.borrow() != nodes;
             *ctl.hw.borrow_mut() = nodes;
-            if nodes_changed && ctl.hw.borrow().sink.is_some() {
-                ctl.write_dsp_config();
+            if nodes_changed && !ctl.demo {
+                ctl.follow_hw_nodes();
             }
             if ctl.pending_volume.get().is_none() {
                 ctl.volume.set(vol);
@@ -302,6 +487,34 @@ impl Controller {
                 ctl.mic_active.set(mic_on);
                 ctl.notify(Change::Dsp);
                 ctl.notify(Change::Mic);
+            }
+        });
+    }
+
+    /// Points the audio services at the headset's current sound card (receiver or cable).
+    fn follow_hw_nodes(&self) {
+        let (has_sink, source) = {
+            let hw = self.hw.borrow();
+            (hw.sink.is_some(), hw.source.clone())
+        };
+        if has_sink {
+            self.write_dsp_config();
+        }
+        let mic = self.mic();
+        gio::spawn_blocking(move || {
+            // The DSP has a filter per card and needs no help, unless it has been running
+            // since before the wired one existed (app just upgraded).
+            let dsp = Service::dsp();
+            if has_sink && dsp.is_active() && pipewire::node_id(pipewire::DSP_WIRED_NODE).is_none() {
+                let _ = dsp.restart();
+            }
+            // The microphone is bound to a single card.
+            let svc = Service::mic();
+            if let Some(src) = source.filter(|_| mic.enabled && svc.is_active()) {
+                let conf = pipewire::render_mic_config(&mic, Some(&src.name), Some(&src.card_name));
+                if svc.write_config(&conf).is_ok_and(|changed| changed) {
+                    let _ = svc.restart();
+                }
             }
         });
     }

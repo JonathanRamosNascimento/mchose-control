@@ -8,13 +8,15 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use crate::protocol;
+use crate::protocol::{self, Link};
 
-/// Static information about a hidraw node that belongs to a supported receiver.
+/// Static information about a hidraw node that belongs to a supported receiver or to a
+/// headset plugged in by cable.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DeviceInfo {
     /// `/dev/hidrawN`
     pub devnode: PathBuf,
+    pub link: Link,
     pub vendor_id: u16,
     pub product_id: u16,
     /// USB product string, e.g. "MCHOSE V9 PRO".
@@ -25,7 +27,8 @@ pub struct DeviceInfo {
     pub phys: String,
 }
 
-/// Lists hidraw nodes that expose the MCHOSE vendor interface.
+/// Lists hidraw nodes that expose the MCHOSE vendor interface, best one first: a headset
+/// plugged in by cable is out of reach of its receiver, so it goes before any receiver.
 pub fn enumerate() -> Vec<DeviceInfo> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir("/sys/class/hidraw") else {
@@ -39,6 +42,7 @@ pub fn enumerate() -> Vec<DeviceInfo> {
             out.push(info);
         }
     }
+    out.sort_by_key(|d: &DeviceInfo| d.link != Link::Wired);
     out
 }
 
@@ -70,7 +74,7 @@ fn probe(sys: &Path) -> Option<DeviceInfo> {
     let bus = parts.next()?;
     let vid = u32::from_str_radix(parts.next()?, 16).ok()? as u16;
     let pid = u32::from_str_radix(parts.next()?, 16).ok()? as u16;
-    if bus != "0003" || vid != protocol::VENDOR_ID || pid != protocol::PRODUCT_ID {
+    if bus != "0003" || !Link::ALL.iter().any(|l| l.usb_ids() == (vid, pid)) {
         return None;
     }
     let descriptor = fs::read(dev.join("report_descriptor")).ok()?;
@@ -80,11 +84,13 @@ fn probe(sys: &Path) -> Option<DeviceInfo> {
     // device -> .../<usb-dev>/<usb-dev>:<cfg>.<intf>/<hid-dev>; strings live on <usb-dev>.
     let usb_dev = fs::canonicalize(&dev).ok()?.parent()?.parent()?.to_path_buf();
     let product = read_trimmed(usb_dev.join("product"))
-        .unwrap_or_else(|| hid_name.trim_start_matches("C-Media Electronics Inc").trim().to_string());
+        .unwrap_or_else(|| hid_name.trim_start_matches("C-Media Electronics Inc").trim_matches(['.', ' ']).to_string());
+    let link = Link::identify(vid, pid, &product)?;
     let manufacturer = read_trimmed(usb_dev.join("manufacturer")).unwrap_or_default();
     let serial = read_trimmed(usb_dev.join("serial")).unwrap_or(uniq);
     Some(DeviceInfo {
         devnode: Path::new("/dev").join(sys.file_name()?),
+        link,
         vendor_id: vid,
         product_id: pid,
         product,
@@ -124,6 +130,19 @@ impl Hidraw {
         }
         // SAFETY: fd is a freshly opened, owned descriptor.
         Ok(Self { fd: unsafe { OwnedFd::from_raw_fd(fd) } })
+    }
+
+    /// Advisory lock between the programs of this project: everyone holds it shared while
+    /// the device is open, a firmware update needs it exclusively. Returns false if
+    /// another process is in the way.
+    pub fn try_lock(&self, exclusive: bool) -> io::Result<bool> {
+        let op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
+        // SAFETY: flock(2) on an owned, open descriptor.
+        if unsafe { libc::flock(self.fd.as_raw_fd(), op | libc::LOCK_NB) } == 0 {
+            return Ok(true);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::WouldBlock { Ok(false) } else { Err(e) }
     }
 
     /// Sends an output report. `frame[0]` must be the report ID.
